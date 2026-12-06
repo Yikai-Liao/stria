@@ -121,11 +121,11 @@ void test_hash_bytes_boundaries() {
         check(h1 == h2, "hash_bytes determinism");
         if (len > 0U) {
             std::string mutated = buf.substr(0, len);
-            mutated[len - 1U] ^= 0x01;
+            mutated[len - 1U] = static_cast<char>(static_cast<unsigned char>(mutated[len - 1U]) ^ 0x01U);
             const std::uint64_t h3 = stria::hash_bytes(mutated.data(), len);
             check(h1 != h3, "hash_bytes last-byte sensitivity");
-            mutated[len - 1U] ^= 0x01;
-            mutated[0] ^= 0x80;
+            mutated[len - 1U] = static_cast<char>(static_cast<unsigned char>(mutated[len - 1U]) ^ 0x01U);
+            mutated[0] = static_cast<char>(static_cast<unsigned char>(mutated[0]) ^ 0x80U);
             const std::uint64_t h4 = stria::hash_bytes(mutated.data(), len);
             check(h1 != h4, "hash_bytes first-byte sensitivity");
         }
