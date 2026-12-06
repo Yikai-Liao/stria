@@ -1,4 +1,4 @@
-# Working on vectab
+# Working on stria
 
 Build a small, reliable engine with shared semantics across language implementations, thin public adapters, and mechanical governance. Prefer fewer concepts and states over extra abstraction. Code and documentation are in English.
 

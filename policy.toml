@@ -22,25 +22,27 @@ bun_package_manager = true
 
 [code]
 core = [
-  "cpp/include/vectab/detail/**/*.hpp",
-  "cpp/include/vectab/hash.hpp",
+  "cpp/include/stria/detail/**/*.hpp",
+  "cpp/include/stria/hash.hpp",
   "cpp/src/**/*.cpp",
 ]
 exclude = ["cpp/tests/**", "bench/**"]
 
 [code.languages.cpp]
 core = [
-  "cpp/include/vectab/detail/**/*.hpp",
-  "cpp/include/vectab/hash.hpp",
+  "cpp/include/stria/detail/**/*.hpp",
+  "cpp/include/stria/hash.hpp",
   "cpp/src/**/*.cpp",
 ]
 exclude = ["cpp/tests/**", "bench/**"]
 
 [code.languages.cpp.subsystems]
-group = ["cpp/include/vectab/detail/group.hpp"]
-table = ["cpp/include/vectab/detail/table_core.hpp"]
-simd = ["cpp/include/vectab/detail/simd_ops.hpp", "cpp/src/simd_kernels.cpp"]
-hash = ["cpp/include/vectab/hash.hpp"]
+group = ["cpp/include/stria/detail/group.hpp"]
+probe = ["cpp/include/stria/detail/probe_engine.hpp"]
+table = ["cpp/include/stria/detail/table_core.hpp"]
+ordered = ["cpp/include/stria/detail/ordered_table_core.hpp"]
+simd = ["cpp/include/stria/detail/simd_ops.hpp", "cpp/src/simd_kernels.cpp"]
+hash = ["cpp/include/stria/hash.hpp"]
 
 [[boundaries]]
 name = "public-header-isolation"
@@ -52,7 +54,7 @@ reason = "Public C++ headers must stay portable, stdlib-only, and free of privat
 name = "no-std-unordered-containers"
 files = ["cpp/include/**/*.hpp", "cpp/src/**/*.cpp"]
 forbid_includes = ["^unordered_map$", "^unordered_set$"]
-reason = "vectab core engine and public headers must never wrap std::unordered_map or std::unordered_set."
+reason = "stria core engine and public headers must never wrap std::unordered_map or std::unordered_set."
 
 [[boundaries]]
 name = "portable-build-paths"

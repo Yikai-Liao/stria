@@ -10,10 +10,11 @@
 #include <type_traits>
 #include <utility>
 
-#include "vectab/detail/table_core.hpp"
-#include "vectab/hash.hpp"
+#include "stria/detail/probe_engine.hpp"
+#include "stria/detail/table_core.hpp"
+#include "stria/hash.hpp"
 
-namespace vectab {
+namespace stria {
 
 /**
  * High-throughput open-addressing flat hash set sharing ``TableCore`` with ``flat_map``.
@@ -25,19 +26,24 @@ namespace vectab {
  *     standard equality automatically use a single 64-byte cache-line ``DirectSimdGroup``
  *     with zero value storage overhead.
  * Hash : typename
- *     Hash functor (defaults to ``vectab::Hash<Key>``).
+ *     Hash functor (defaults to ``stria::Hash<Key>``).
  * KeyEqual : typename
  *     Equality predicate (defaults to ``std::equal_to<>``).
+ * Allocator : ByteAllocator
+ *     Aligned byte allocator (defaults to ``stria::AlignedHeapAllocator``).
  *
  * Notes
  * -----
- * Derived directly from ``TableCore<Key, EmptyValue, Hash, KeyEqual>`` so all probing,
- * self-healing ``OverflowFilter`` maintenance, and SIMD matching share one authority.
+ * Derived directly from ``TableCore<Key, EmptyValue, Hash, KeyEqual, Allocator>`` so all
+ * probing, self-healing ``OverflowFilter`` maintenance, and SIMD matching share one authority.
  */
-template <typename Key, typename Hash = vectab::Hash<Key>, typename KeyEqual = std::equal_to<>>
+template <typename Key,
+          typename Hash = stria::Hash<Key>,
+          typename KeyEqual = std::equal_to<>,
+          ByteAllocator Allocator = AlignedHeapAllocator>
 class flat_set {
 private:
-    using Core = detail::TableCore<Key, detail::EmptyValue, Hash, KeyEqual>;
+    using Core = detail::TableCore<Key, detail::EmptyValue, Hash, KeyEqual, Allocator>;
 
 public:
     using key_type = Key;
@@ -46,6 +52,7 @@ public:
     using difference_type = std::ptrdiff_t;
     using hasher = Hash;
     using key_equal = KeyEqual;
+    using allocator_type = Allocator;
     using iterator = typename Core::const_iterator;
     using const_iterator = typename Core::const_iterator;
 
@@ -53,16 +60,18 @@ public:
 
     explicit flat_set(size_type expected_elements,
                       const Hash& hash = Hash{},
-                      const KeyEqual& eq = KeyEqual{})
-        : core_(expected_elements, hash, eq) {}
+                      const KeyEqual& eq = KeyEqual{},
+                      const Allocator& alloc = Allocator{})
+        : core_(expected_elements, hash, eq, alloc) {}
 
     template <typename InputIt>
     flat_set(InputIt first,
              InputIt last,
              size_type expected_elements = 0U,
              const Hash& hash = Hash{},
-             const KeyEqual& eq = KeyEqual{})
-        : core_(expected_elements, hash, eq) {
+             const KeyEqual& eq = KeyEqual{},
+             const Allocator& alloc = Allocator{})
+        : core_(expected_elements, hash, eq, alloc) {
         for (; first != last; ++first) {
             emplace(*first);
         }
@@ -71,8 +80,12 @@ public:
     flat_set(std::initializer_list<Key> init,
              size_type expected_elements = 0U,
              const Hash& hash = Hash{},
-             const KeyEqual& eq = KeyEqual{})
-        : core_(expected_elements > init.size() ? expected_elements : init.size(), hash, eq) {
+             const KeyEqual& eq = KeyEqual{},
+             const Allocator& alloc = Allocator{})
+        : core_(expected_elements > init.size() ? expected_elements : init.size(),
+                hash,
+                eq,
+                alloc) {
         for (const auto& key : init) {
             emplace(key);
         }
@@ -89,11 +102,20 @@ public:
     [[nodiscard]] float max_load_factor() const noexcept { return core_.max_load_factor(); }
     [[nodiscard]] const Hash& hash_function() const noexcept { return core_.hash_function(); }
     [[nodiscard]] const KeyEqual& key_eq() const noexcept { return core_.key_eq(); }
+    [[nodiscard]] const Allocator& get_allocator() const noexcept { return core_.get_allocator(); }
 
     [[nodiscard]] const_iterator begin() const noexcept { return core_.begin(); }
     [[nodiscard]] const_iterator cbegin() const noexcept { return core_.cbegin(); }
     [[nodiscard]] const_iterator end() const noexcept { return core_.end(); }
     [[nodiscard]] const_iterator cend() const noexcept { return core_.cend(); }
+
+    /**
+     * Visit every live ``const Key&`` entry with zero iterator wrapper overhead.
+     */
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        core_.for_each(std::forward<Fn>(fn));
+    }
 
     void clear() noexcept { core_.clear(); }
     void reserve(size_type count) { core_.reserve(count); }
@@ -193,4 +215,4 @@ private:
     Core core_{};
 };
 
-}  // namespace vectab
+}  // namespace stria

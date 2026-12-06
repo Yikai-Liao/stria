@@ -28,3 +28,15 @@ operation = "iterate_full"
 
 [[include]]
 operation = "batch_lookup"
+
+[[include]]
+operation = "ordered_small"
+
+[[include]]
+operation = "ordered_jit_ic"
+
+[[include]]
+operation = "ordered_churn"
+
+[[include]]
+operation = "ordered_iterate"

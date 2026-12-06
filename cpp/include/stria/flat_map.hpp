@@ -11,10 +11,11 @@
 #include <type_traits>
 #include <utility>
 
-#include "vectab/detail/table_core.hpp"
-#include "vectab/hash.hpp"
+#include "stria/detail/probe_engine.hpp"
+#include "stria/detail/table_core.hpp"
+#include "stria/hash.hpp"
 
-namespace vectab {
+namespace stria {
 
 /**
  * High-throughput open-addressing flat hash map backed by cache-line SIMD groups.
@@ -28,10 +29,12 @@ namespace vectab {
  * Value : typename
  *     Mapped value type. Move-only and non-default-constructible types are supported.
  * Hash : typename
- *     Hash functor (defaults to ``vectab::Hash<Key>``). Non-avalanching hashers are
- *     automatically mixed via ``vectab::mix64``.
+ *     Hash functor (defaults to ``stria::Hash<Key>``). Non-avalanching hashers are
+ *     automatically mixed via ``stria::mix64``.
  * KeyEqual : typename
  *     Equality predicate (defaults to ``std::equal_to<>`` for transparent lookup).
+ * Allocator : ByteAllocator
+ *     Aligned byte allocator (defaults to ``stria::AlignedHeapAllocator``).
  *
  * Notes
  * -----
@@ -41,11 +44,12 @@ namespace vectab {
  */
 template <typename Key,
           typename Value,
-          typename Hash = vectab::Hash<Key>,
-          typename KeyEqual = std::equal_to<>>
+          typename Hash = stria::Hash<Key>,
+          typename KeyEqual = std::equal_to<>,
+          ByteAllocator Allocator = AlignedHeapAllocator>
 class flat_map {
 private:
-    using Core = detail::TableCore<Key, Value, Hash, KeyEqual>;
+    using Core = detail::TableCore<Key, Value, Hash, KeyEqual, Allocator>;
 
 public:
     using key_type = Key;
@@ -55,6 +59,7 @@ public:
     using difference_type = std::ptrdiff_t;
     using hasher = Hash;
     using key_equal = KeyEqual;
+    using allocator_type = Allocator;
     using iterator = typename Core::iterator;
     using const_iterator = typename Core::const_iterator;
 
@@ -62,16 +67,18 @@ public:
 
     explicit flat_map(size_type expected_elements,
                       const Hash& hash = Hash{},
-                      const KeyEqual& eq = KeyEqual{})
-        : core_(expected_elements, hash, eq) {}
+                      const KeyEqual& eq = KeyEqual{},
+                      const Allocator& alloc = Allocator{})
+        : core_(expected_elements, hash, eq, alloc) {}
 
     template <typename InputIt>
     flat_map(InputIt first,
              InputIt last,
              size_type expected_elements = 0U,
              const Hash& hash = Hash{},
-             const KeyEqual& eq = KeyEqual{})
-        : core_(expected_elements, hash, eq) {
+             const KeyEqual& eq = KeyEqual{},
+             const Allocator& alloc = Allocator{})
+        : core_(expected_elements, hash, eq, alloc) {
         for (; first != last; ++first) {
             emplace(first->first, first->second);
         }
@@ -80,8 +87,12 @@ public:
     flat_map(std::initializer_list<value_type> init,
              size_type expected_elements = 0U,
              const Hash& hash = Hash{},
-             const KeyEqual& eq = KeyEqual{})
-        : core_(expected_elements > init.size() ? expected_elements : init.size(), hash, eq) {
+             const KeyEqual& eq = KeyEqual{},
+             const Allocator& alloc = Allocator{})
+        : core_(expected_elements > init.size() ? expected_elements : init.size(),
+                hash,
+                eq,
+                alloc) {
         for (const auto& entry : init) {
             emplace(entry.first, entry.second);
         }
@@ -98,6 +109,7 @@ public:
     [[nodiscard]] float max_load_factor() const noexcept { return core_.max_load_factor(); }
     [[nodiscard]] const Hash& hash_function() const noexcept { return core_.hash_function(); }
     [[nodiscard]] const KeyEqual& key_eq() const noexcept { return core_.key_eq(); }
+    [[nodiscard]] const Allocator& get_allocator() const noexcept { return core_.get_allocator(); }
 
     [[nodiscard]] iterator begin() noexcept { return core_.begin(); }
     [[nodiscard]] const_iterator begin() const noexcept { return core_.begin(); }
@@ -105,6 +117,19 @@ public:
     [[nodiscard]] iterator end() noexcept { return core_.end(); }
     [[nodiscard]] const_iterator end() const noexcept { return core_.end(); }
     [[nodiscard]] const_iterator cend() const noexcept { return core_.cend(); }
+
+    /**
+     * Visit every live ``(const Key&, Value&)`` entry with zero iterator wrapper overhead.
+     */
+    template <typename Fn>
+    void for_each(Fn&& fn) {
+        core_.for_each(std::forward<Fn>(fn));
+    }
+
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        core_.for_each(std::forward<Fn>(fn));
+    }
 
     void clear() noexcept { core_.clear(); }
     void reserve(size_type count) { core_.reserve(count); }
@@ -166,7 +191,7 @@ public:
     [[nodiscard]] Value& at(const Key& key) {
         auto it = find(key);
         if (it == end()) {
-            throw std::out_of_range("vectab::flat_map::at: key not found");
+            throw std::out_of_range("stria::flat_map::at: key not found");
         }
         return it->second;
     }
@@ -174,7 +199,7 @@ public:
     [[nodiscard]] const Value& at(const Key& key) const {
         auto it = find(key);
         if (it == end()) {
-            throw std::out_of_range("vectab::flat_map::at: key not found");
+            throw std::out_of_range("stria::flat_map::at: key not found");
         }
         return it->second;
     }
@@ -184,7 +209,7 @@ public:
     [[nodiscard]] Value& at(const Query& key) {
         auto it = find(key);
         if (it == end()) {
-            throw std::out_of_range("vectab::flat_map::at: key not found");
+            throw std::out_of_range("stria::flat_map::at: key not found");
         }
         return it->second;
     }
@@ -194,13 +219,65 @@ public:
     [[nodiscard]] const Value& at(const Query& key) const {
         auto it = find(key);
         if (it == end()) {
-            throw std::out_of_range("vectab::flat_map::at: key not found");
+            throw std::out_of_range("stria::flat_map::at: key not found");
         }
         return it->second;
     }
 
     Value& operator[](const Key& key) { return try_emplace(key).first->second; }
     Value& operator[](Key&& key) { return try_emplace(std::move(key)).first->second; }
+
+    /**
+     * Single-pass software-pipelined batch lookup consuming hits while each group is hot in L1D.
+     *
+     * Parameters
+     * ----------
+     * keys : std::span<const Query>
+     *     Input keys to query.
+     * on_hit : Fn(std::size_t index, const Key& key, Value& value)
+     *     Callback invoked immediately on hit while the resident cache line is in L1D.
+     * on_miss : Fn(std::size_t index)
+     *     Callback invoked on miss.
+     */
+    template <typename OnHit, typename OnMiss>
+    void find_batch_each(std::span<const Key> keys, OnHit&& on_hit, OnMiss&& on_miss) {
+        core_.find_batch_each(keys, std::forward<OnHit>(on_hit), std::forward<OnMiss>(on_miss));
+    }
+
+    template <typename OnHit, typename OnMiss>
+    void find_batch_each(std::span<const Key> keys, OnHit&& on_hit, OnMiss&& on_miss) const {
+        core_.find_batch_each(keys, std::forward<OnHit>(on_hit), std::forward<OnMiss>(on_miss));
+    }
+
+    template <typename Query, typename OnHit, typename OnMiss>
+        requires detail::TransparentPair<Hash, KeyEqual>
+    void find_batch_each(std::span<const Query> keys, OnHit&& on_hit, OnMiss&& on_miss) {
+        core_.find_batch_each(keys, std::forward<OnHit>(on_hit), std::forward<OnMiss>(on_miss));
+    }
+
+    template <typename Query, typename OnHit, typename OnMiss>
+        requires detail::TransparentPair<Hash, KeyEqual>
+    void find_batch_each(std::span<const Query> keys, OnHit&& on_hit, OnMiss&& on_miss) const {
+        core_.find_batch_each(keys, std::forward<OnHit>(on_hit), std::forward<OnMiss>(on_miss));
+    }
+
+    template <typename KeysRange, typename OnHit, typename OnMiss>
+        requires(detail::TransparentPair<Hash, KeyEqual>
+                 && requires(const KeysRange& r) { std::span{r}; })
+    void find_batch_each(const KeysRange& keys, OnHit&& on_hit, OnMiss&& on_miss) {
+        auto s = std::span{keys};
+        core_.find_batch_each(std::span<const typename decltype(s)::value_type>{s.data(), s.size()},
+                              std::forward<OnHit>(on_hit), std::forward<OnMiss>(on_miss));
+    }
+
+    template <typename KeysRange, typename OnHit, typename OnMiss>
+        requires(detail::TransparentPair<Hash, KeyEqual>
+                 && requires(const KeysRange& r) { std::span{r}; })
+    void find_batch_each(const KeysRange& keys, OnHit&& on_hit, OnMiss&& on_miss) const {
+        auto s = std::span{keys};
+        core_.find_batch_each(std::span<const typename decltype(s)::value_type>{s.data(), s.size()},
+                              std::forward<OnHit>(on_hit), std::forward<OnMiss>(on_miss));
+    }
 
     /**
      * Software-pipelined batch lookup resolving mapped pointers for L3/DRAM-resident maps.
@@ -377,4 +454,4 @@ private:
     Core core_{};
 };
 
-}  // namespace vectab
+}  // namespace stria

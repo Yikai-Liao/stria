@@ -1,4 +1,4 @@
-# Contributing to vectab
+# Contributing to stria
 
 ## Validation
 

@@ -15,51 +15,33 @@
 #include <type_traits>
 #include <utility>
 
-#include "vectab/detail/group.hpp"
-#include "vectab/hash.hpp"
+#include "stria/detail/group.hpp"
+#include "stria/detail/probe_engine.hpp"
+#include "stria/hash.hpp"
 
-#if defined(_MSC_VER)
-#include <xmmintrin.h>
-#endif
-
-namespace vectab::detail {
-
-inline void prefetch_read(const void* ptr) noexcept {
-#if defined(__clang__) || defined(__GNUC__)
-    __builtin_prefetch(ptr, 0, 1);
-#elif defined(_MSC_VER)
-    _mm_prefetch(static_cast<const char*>(ptr), _MM_HINT_T0);
-#else
-    (void)ptr;
-#endif
-}
-
-#if defined(__clang__) || defined(__GNUC__)
-#define VECTAB_NOINLINE __attribute__((noinline))
-#elif defined(_MSC_VER)
-#define VECTAB_NOINLINE __declspec(noinline)
-#else
-#define VECTAB_NOINLINE
-#endif
-
-template <typename Hash, typename KeyEqual>
-concept TransparentPair =
-    requires {
-        typename Hash::is_transparent;
-        typename KeyEqual::is_transparent;
-    };
+namespace stria::detail {
 
 // Shared open-addressing hash table core backing both flat_map and flat_set.
-// Owns memory allocation, independent double-hashed triangular probing, self-healing
-// OverflowFilter maintenance, exception-safe growth, iteration, and prefetch batch lookup.
-template <typename Key, typename Value, typename Hash, typename KeyEqual>
+// Owns memory allocation via ByteAllocator, independent double-hashed triangular probing
+// via ProbeSeq/GroupProber, self-healing OverflowFilter maintenance, exception-safe growth,
+// single-branch iteration, and single-pass prefetch batch lookup.
+template <typename Key,
+          typename Value,
+          typename Hash,
+          typename KeyEqual,
+          ByteAllocator Allocator = AlignedHeapAllocator>
 class TableCore {
 public:
     using Group = SelectGroupLayout<Key, Value, KeyEqual>;
+    using Prober = GroupProber<Group>;
+    using OccMask = typename Group::OccMask;
+    using OccBits = typename OccMask::bits_type;
+    using SignedOccBits = std::make_signed_t<OccBits>;
     using size_type = std::size_t;
     static constexpr bool IS_SET = std::same_as<Value, EmptyValue>;
     static constexpr size_type NPOS = std::numeric_limits<size_type>::max();
-    static constexpr std::uint32_t LAZY_ITER_MASK = 0x80000000U;
+    static constexpr OccBits LAZY_ITER_MASK =
+        static_cast<OccBits>(OccBits{1} << (sizeof(OccBits) * 8U - 1U));
 
     struct MapEntryRef {
         const Key& first;
@@ -77,11 +59,11 @@ public:
         [[nodiscard]] const Ref* operator->() const noexcept { return &ref; }
     };
 
-    // Iterator layout (24 bytes):
-    //   cur_ == nullptr marks end().
+    // Iterator layout:
+    //   cur_ == nullptr marks end() (invariant: slot_ == 0 at end()).
     //   slot_ directly indexes the active slot (zero tzcnt on dereference).
-    //   rem_mask_ holds remaining occupied slots in *cur_ during iteration, or LAZY_ITER_MASK
-    //   when produced by find()/emplace() so find() avoids reloading/computing occupied masks.
+    //   rem_mask_ holds remaining canonical occupied lane bits in *cur_, or LAZY_ITER_MASK
+    //   when produced by find()/emplace() so find() avoids reloading occupied masks.
     template <bool IsConst>
     class Iterator {
     public:
@@ -99,10 +81,9 @@ public:
         Iterator(const Iterator&) noexcept = default;
         Iterator& operator=(const Iterator&) noexcept = default;
 
-        Iterator(GroupPtr cur, GroupPtr end, std::uint32_t slot, std::uint32_t rem_mask) noexcept
+        Iterator(GroupPtr cur, GroupPtr end, std::uint32_t slot, OccBits rem_mask) noexcept
             : cur_(cur), end_(end), slot_(slot), rem_mask_(rem_mask) {}
 
-        // Allow implicit conversion from mutable iterator to const_iterator.
         Iterator(const Iterator<false>& other) noexcept
             requires(IsConst)
             : cur_(other.cur_), end_(other.end_), slot_(other.slot_), rem_mask_(other.rem_mask_) {}
@@ -126,9 +107,10 @@ public:
         }
 
         Iterator& operator++() noexcept {
-            if (static_cast<std::int32_t>(rem_mask_) > 0) [[likely]] {
-                slot_ = static_cast<std::uint32_t>(std::countr_zero(rem_mask_));
-                rem_mask_ &= rem_mask_ - 1U;
+            if (static_cast<SignedOccBits>(rem_mask_) > 0) [[likely]] {
+                OccMask rem{rem_mask_};
+                slot_ = rem.pop_first();
+                rem_mask_ = rem.raw();
                 return *this;
             }
             advance_slow();
@@ -141,9 +123,18 @@ public:
             return copy;
         }
 
+        // Single-branch comparison against end() (constant-folds to cur_ == nullptr when
+        // other is default-constructed end()) while preserving full iterator equality.
         template <bool OtherConst>
         [[nodiscard]] bool operator==(const Iterator<OtherConst>& other) const noexcept {
-            return cur_ == other.cur_ && slot_ == other.slot_;
+            if (cur_ != other.cur_) {
+                return false;
+            }
+            return other.cur_ == nullptr || slot_ == other.slot_;
+        }
+
+        [[nodiscard]] bool operator==(std::default_sentinel_t) const noexcept {
+            return cur_ == nullptr;
         }
 
     private:
@@ -153,19 +144,19 @@ public:
 
         void advance_slow() noexcept {
             if (rem_mask_ == LAZY_ITER_MASK) [[unlikely]] {
-                const std::uint32_t higher = cur_->match_occupied() & (~((2U << slot_) - 1U));
-                if (higher != 0U) {
-                    slot_ = static_cast<std::uint32_t>(std::countr_zero(higher));
-                    rem_mask_ = higher & (higher - 1U);
+                OccMask higher = cur_->match_occupied().higher_than(slot_);
+                if (higher.any()) {
+                    slot_ = higher.pop_first();
+                    rem_mask_ = higher.raw();
                     return;
                 }
             }
             ++cur_;
             while (cur_ != end_) {
-                const std::uint32_t occ = cur_->match_occupied();
-                if (occ != 0U) {
-                    slot_ = static_cast<std::uint32_t>(std::countr_zero(occ));
-                    rem_mask_ = occ & (occ - 1U);
+                OccMask occ = cur_->match_occupied();
+                if (occ.any()) {
+                    slot_ = occ.pop_first();
+                    rem_mask_ = occ.raw();
                     return;
                 }
                 ++cur_;
@@ -178,51 +169,54 @@ public:
         GroupPtr cur_ = nullptr;
         GroupPtr end_ = nullptr;
         std::uint32_t slot_ = 0U;
-        std::uint32_t rem_mask_ = 0U;
+        OccBits rem_mask_ = 0U;
     };
 
     using iterator = Iterator<false>;
     using const_iterator = Iterator<true>;
 
     TableCore() noexcept(std::is_nothrow_default_constructible_v<Hash>
-                         && std::is_nothrow_default_constructible_v<KeyEqual>) = default;
+                         && std::is_nothrow_default_constructible_v<KeyEqual>
+                         && std::is_nothrow_default_constructible_v<Allocator>) = default;
 
     explicit TableCore(size_type expected_elements,
                        const Hash& hash = Hash{},
-                       const KeyEqual& eq = KeyEqual{})
-        : hash_(hash), eq_(eq) {
+                       const KeyEqual& eq = KeyEqual{},
+                       const Allocator& alloc = Allocator{})
+        : hash_(hash), eq_(eq), alloc_(alloc) {
         if (expected_elements > 0U) {
             reserve(expected_elements);
         }
     }
 
-    TableCore(const TableCore& other) : hash_(other.hash_), eq_(other.eq_) {
+    TableCore(const TableCore& other)
+        : hash_(other.hash_), eq_(other.eq_), alloc_(other.alloc_) {
         if (other.size_ == 0U) {
             return;
         }
         const size_type num_groups = other.group_count();
-        GroupAllocation alloc = allocate_groups(num_groups);
+        GroupAllocation<Group, Allocator> alloc_guard(alloc_, num_groups);
         const std::uint32_t new_shift = shift_for(num_groups);
         for (size_type gi = 0; gi < num_groups; ++gi) {
             const Group& src = other.groups_[gi];
-            std::uint32_t occ = src.match_occupied();
-            while (occ != 0U) {
-                const auto slot = static_cast<size_type>(std::countr_zero(occ));
-                const std::uint64_t h = mix_hash(src.key_at(slot));
+            OccMask occ = src.match_occupied();
+            while (occ.any()) {
+                const auto slot = static_cast<size_type>(occ.pop_first());
+                const std::uint64_t h = mix_hash(hash_, src.key_at(slot));
                 if constexpr (IS_SET) {
-                    insert_unique_into(alloc.ptr, num_groups - 1U, new_shift, h, src.key_at(slot));
+                    insert_unique_into(alloc_guard.ptr, num_groups - 1U, new_shift, h,
+                                       src.key_at(slot));
                 } else {
-                    insert_unique_into(alloc.ptr, num_groups - 1U, new_shift, h, src.key_at(slot),
-                                       src.value_at(slot));
+                    insert_unique_into(alloc_guard.ptr, num_groups - 1U, new_shift, h,
+                                       src.key_at(slot), src.value_at(slot));
                 }
-                occ &= occ - 1U;
             }
         }
-        groups_ = alloc.release();
+        groups_ = alloc_guard.release();
         group_mask_ = num_groups - 1U;
         shift_ = new_shift;
         size_ = other.size_;
-        max_size_ = max_size_for(num_groups);
+        max_size_ = max_size_for<Group>(num_groups);
     }
 
     TableCore(TableCore&& other) noexcept
@@ -232,7 +226,8 @@ public:
           max_size_(std::exchange(other.max_size_, 0U)),
           shift_(std::exchange(other.shift_, 0U)),
           hash_(std::move(other.hash_)),
-          eq_(std::move(other.eq_)) {}
+          eq_(std::move(other.eq_)),
+          alloc_(std::move(other.alloc_)) {}
 
     TableCore& operator=(const TableCore& other) {
         if (this != &other) {
@@ -252,11 +247,18 @@ public:
             shift_ = std::exchange(other.shift_, 0U);
             hash_ = std::move(other.hash_);
             eq_ = std::move(other.eq_);
+            alloc_ = std::move(other.alloc_);
         }
         return *this;
     }
 
-    ~TableCore() noexcept { destroy_and_deallocate(); }
+    ~TableCore() noexcept {
+        if constexpr (Allocator::is_noop_deallocate && std::is_trivially_destructible_v<Key>
+                      && (IS_SET || std::is_trivially_destructible_v<Value>)) {
+            return;
+        }
+        destroy_and_deallocate();
+    }
 
     void swap(TableCore& other) noexcept {
         using std::swap;
@@ -267,6 +269,7 @@ public:
         swap(shift_, other.shift_);
         swap(hash_, other.hash_);
         swap(eq_, other.eq_);
+        swap(alloc_, other.alloc_);
     }
 
     [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
@@ -287,6 +290,7 @@ public:
     }
     [[nodiscard]] const Hash& hash_function() const noexcept { return hash_; }
     [[nodiscard]] const KeyEqual& key_eq() const noexcept { return eq_; }
+    [[nodiscard]] const Allocator& get_allocator() const noexcept { return alloc_; }
 
     [[nodiscard]] iterator begin() noexcept { return first_occupied<false>(); }
     [[nodiscard]] const_iterator begin() const noexcept { return first_occupied<true>(); }
@@ -294,6 +298,70 @@ public:
     [[nodiscard]] iterator end() noexcept { return iterator{}; }
     [[nodiscard]] const_iterator end() const noexcept { return const_iterator{}; }
     [[nodiscard]] const_iterator cend() const noexcept { return const_iterator{}; }
+
+    template <typename Fn>
+    void for_each(Fn&& fn) {
+        if (groups_ == nullptr || size_ == 0U) {
+            return;
+        }
+        const size_type num_groups = group_mask_ + 1U;
+        for (size_type gi = 0; gi < num_groups; ++gi) {
+            Group& g = groups_[gi];
+            OccMask occ = g.match_occupied();
+            if constexpr (Group::IS_EXACT_MATCH) {
+                if (occ.raw() == Group::KeyBlock::ALL_SLOTS_CANONICAL) {
+                    for (size_type s = 0; s < Group::SLOTS; ++s) {
+                        if constexpr (IS_SET) {
+                            fn(g.key_at(s));
+                        } else {
+                            fn(g.key_at(s), g.value_at(s));
+                        }
+                    }
+                    continue;
+                }
+            }
+            while (occ.any()) {
+                const auto slot = static_cast<size_type>(occ.pop_first());
+                if constexpr (IS_SET) {
+                    fn(g.key_at(slot));
+                } else {
+                    fn(g.key_at(slot), g.value_at(slot));
+                }
+            }
+        }
+    }
+
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        if (groups_ == nullptr || size_ == 0U) {
+            return;
+        }
+        const size_type num_groups = group_mask_ + 1U;
+        for (size_type gi = 0; gi < num_groups; ++gi) {
+            const Group& g = groups_[gi];
+            OccMask occ = g.match_occupied();
+            if constexpr (Group::IS_EXACT_MATCH) {
+                if (occ.raw() == Group::KeyBlock::ALL_SLOTS_CANONICAL) {
+                    for (size_type s = 0; s < Group::SLOTS; ++s) {
+                        if constexpr (IS_SET) {
+                            fn(g.key_at(s));
+                        } else {
+                            fn(g.key_at(s), g.value_at(s));
+                        }
+                    }
+                    continue;
+                }
+            }
+            while (occ.any()) {
+                const auto slot = static_cast<size_type>(occ.pop_first());
+                if constexpr (IS_SET) {
+                    fn(g.key_at(slot));
+                } else {
+                    fn(g.key_at(slot), g.value_at(slot));
+                }
+            }
+        }
+    }
 
     void clear() noexcept {
         if (groups_ == nullptr || size_ == 0U) {
@@ -308,12 +376,12 @@ public:
 
     void reserve(size_type count) {
         if (count > max_size_) {
-            rehash_groups(groups_needed_for(count));
+            rehash_groups(groups_needed_for<Group>(count));
         }
     }
 
     void rehash(size_type min_slots) {
-        const size_type min_groups_for_size = size_ == 0U ? 0U : groups_needed_for(size_);
+        const size_type min_groups_for_size = size_ == 0U ? 0U : groups_needed_for<Group>(size_);
         const size_type req_groups =
             min_slots == 0U ? 0U : next_pow2_min2((min_slots + Group::SLOTS - 1U) / Group::SLOTS);
         const size_type target_groups =
@@ -330,7 +398,7 @@ public:
             destroy_and_deallocate();
             return;
         }
-        const size_type minimal_groups = groups_needed_for(size_);
+        const size_type minimal_groups = groups_needed_for<Group>(size_);
         if (minimal_groups < group_count()) {
             rehash_groups(minimal_groups);
         }
@@ -351,7 +419,7 @@ public:
         if (groups_ == nullptr) [[unlikely]] {
             return false;
         }
-        const std::uint64_t h = mix_hash(key);
+        const std::uint64_t h = mix_hash(hash_, key);
         const size_type g0 = primary_group(h);
         const Group& g = groups_[g0];
         if (try_match_group(g, key, h, [](std::uint32_t) noexcept {})) [[likely]] {
@@ -360,7 +428,7 @@ public:
         if (!g.may_have_overflow(h)) [[likely]] {
             return false;
         }
-        return find_overflow(key, h, g0).first != nullptr;
+        return find_overflow(key, h).first != nullptr;
     }
 
     template <typename Query>
@@ -368,23 +436,72 @@ public:
         return contains(key) ? 1U : 0U;
     }
 
+    // Deep single-pass batch primitive: consumes (index, key, value) immediately while the
+    // 64B/128B group cache line is hot in L1D.
+    template <typename Query, typename OnHit, typename OnMiss>
+        requires(!IS_SET)
+    void find_batch_each(std::span<const Query> keys, OnHit&& on_hit, OnMiss&& on_miss) {
+        if (groups_ == nullptr) [[unlikely]] {
+            for (size_type i = 0; i < keys.size(); ++i) {
+                on_miss(i);
+            }
+            return;
+        }
+        run_batch_pipeline(
+            keys,
+            [&](size_type i, const Group* gp, std::uint32_t slot) {
+                auto* mut_gp = const_cast<Group*>(gp);
+                on_hit(i, mut_gp->key_at(slot), mut_gp->value_at(slot));
+            },
+            std::forward<OnMiss>(on_miss));
+    }
+
+    template <typename Query, typename OnHit, typename OnMiss>
+        requires(!IS_SET)
+    void find_batch_each(std::span<const Query> keys, OnHit&& on_hit, OnMiss&& on_miss) const {
+        if (groups_ == nullptr) [[unlikely]] {
+            for (size_type i = 0; i < keys.size(); ++i) {
+                on_miss(i);
+            }
+            return;
+        }
+        run_batch_pipeline(
+            keys,
+            [&](size_type i, const Group* gp, std::uint32_t slot) {
+                on_hit(i, gp->key_at(slot), gp->value_at(slot));
+            },
+            std::forward<OnMiss>(on_miss));
+    }
+
     template <typename Query, typename ValuePtr>
         requires(!IS_SET && std::same_as<ValuePtr, const Value*>)
     void find_batch(std::span<const Query> keys, std::span<ValuePtr> out) const {
-        find_batch_impl(keys, out);
+        if (keys.size() != out.size()) {
+            throw std::invalid_argument("stria::find_batch: keys and out spans must match in size");
+        }
+        find_batch_each(
+            keys,
+            [&](size_type i, const Key&, const Value& v) noexcept { out[i] = &v; },
+            [&](size_type i) noexcept { out[i] = nullptr; });
     }
 
     template <typename Query>
         requires(!IS_SET)
     void find_batch(std::span<const Query> keys, std::span<Value*> out) {
-        find_batch_impl(keys, out);
+        if (keys.size() != out.size()) {
+            throw std::invalid_argument("stria::find_batch: keys and out spans must match in size");
+        }
+        find_batch_each(
+            keys,
+            [&](size_type i, const Key&, Value& v) noexcept { out[i] = &v; },
+            [&](size_type i) noexcept { out[i] = nullptr; });
     }
 
     template <typename Query>
     void contains_batch(std::span<const Query> keys, std::span<std::uint8_t> out) const {
         if (keys.size() != out.size()) {
             throw std::invalid_argument(
-                "vectab::contains_batch: keys and out spans must match in size");
+                "stria::contains_batch: keys and out spans must match in size");
         }
         if (groups_ == nullptr) [[unlikely]] {
             if (!out.empty()) {
@@ -400,7 +517,7 @@ public:
 
     template <typename KeyArg, typename... ValArgs>
     std::pair<iterator, bool> try_emplace_impl(KeyArg&& key, ValArgs&&... val_args) {
-        const std::uint64_t h = mix_hash(key);
+        const std::uint64_t h = mix_hash(hash_, key);
         if (groups_ == nullptr) [[unlikely]] {
             rehash_groups(2U);
             return insert_unique_after_hash(h, std::forward<KeyArg>(key),
@@ -420,9 +537,9 @@ public:
                 return insert_unique_after_hash(h, std::forward<KeyArg>(key),
                                                 std::forward<ValArgs>(val_args)...);
             }
-            const std::uint32_t empty_mask = home.match_empty();
-            if (empty_mask != 0U) [[likely]] {
-                const auto slot = static_cast<std::uint32_t>(std::countr_zero(empty_mask));
+            const OccMask empty_mask = home.match_empty();
+            if (empty_mask.any()) [[likely]] {
+                const std::uint32_t slot = empty_mask.first();
                 home.emplace_at(slot, h, std::forward<KeyArg>(key),
                                 std::forward<ValArgs>(val_args)...);
                 ++size_;
@@ -430,8 +547,7 @@ public:
             }
         }
 
-        return try_emplace_slow(g0, h, std::forward<KeyArg>(key),
-                                std::forward<ValArgs>(val_args)...);
+        return try_emplace_slow(h, std::forward<KeyArg>(key), std::forward<ValArgs>(val_args)...);
     }
 
     template <typename Query>
@@ -439,38 +555,22 @@ public:
         if (groups_ == nullptr) [[unlikely]] {
             return 0U;
         }
-        const std::uint64_t h = mix_hash(key);
-        size_type idx = primary_group(h);
+        const std::uint64_t h = mix_hash(hash_, key);
+        ProbeSeq seq(h, shift_, group_mask_);
 
-        {
-            Group& g = groups_[idx];
+        for (size_type probed = 0U; probed <= group_mask_; ++probed) {
+            Group& g = groups_[seq.group_index()];
             std::uint32_t found = 0U;
             if (try_match_group(g, key, h, [&](std::uint32_t s) noexcept { found = s; })) [[likely]] {
-                g.erase_at(found);
+                Prober::erase_slot_and_heal(groups_, group_mask_, shift_, h, seq.group_index(),
+                                            found, seq.depth);
                 --size_;
                 return 1U;
             }
             if (!g.may_have_overflow(h)) [[likely]] {
                 return 0U;
             }
-        }
-
-        const size_type step = probe_step(h);
-        size_type delta = step;
-        for (size_type depth = 1U; depth <= group_mask_; ++depth) {
-            idx = (idx + delta) & group_mask_;
-            delta += step;
-            Group& g = groups_[idx];
-            std::uint32_t found = 0U;
-            if (try_match_group(g, key, h, [&](std::uint32_t s) noexcept { found = s; })) {
-                g.erase_at(found);
-                --size_;
-                update_predecessors<false>(groups_, group_mask_, shift_, h, depth);
-                return 1U;
-            }
-            if (!g.may_have_overflow(h)) [[likely]] {
-                return 0U;
-            }
+            seq.advance();
         }
         return 0U;
     }
@@ -479,28 +579,18 @@ public:
         std::is_nothrow_invocable_v<const Hash&, const Key&>) {
         const auto gi = static_cast<size_type>(pos.cur_ - groups_);
         const auto slot = static_cast<size_type>(pos.slot_);
-        const std::uint64_t h = mix_hash(groups_[gi].key_at(slot));
+        const std::uint64_t h = mix_hash(hash_, groups_[gi].key_at(slot));
 
         groups_[gi].erase_at(slot);
         --size_;
-
-        size_type p_idx = primary_group(h);
-        if (p_idx != gi) {
-            const size_type step = probe_step(h);
-            size_type delta = step;
-            while (p_idx != gi) {
-                groups_[p_idx].dec_overflow(h);
-                p_idx = (p_idx + delta) & group_mask_;
-                delta += step;
-            }
-        }
+        Prober::heal_predecessors_to(groups_, group_mask_, shift_, h, gi);
 
         Group* const cur = groups_ + gi;
         Group* const end_ptr = groups_end();
-        const std::uint32_t higher = cur->match_occupied() & (~((2U << pos.slot_) - 1U));
-        if (higher != 0U) {
-            const auto next_slot = static_cast<std::uint32_t>(std::countr_zero(higher));
-            return iterator(cur, end_ptr, next_slot, higher & (higher - 1U));
+        OccMask higher = cur->match_occupied().higher_than(pos.slot_);
+        if (higher.any()) {
+            const std::uint32_t next_slot = higher.pop_first();
+            return iterator(cur, end_ptr, next_slot, higher.raw());
         }
         iterator next_it(cur, end_ptr, 0U, 0U);
         next_it.advance_slow();
@@ -508,50 +598,20 @@ public:
     }
 
 private:
-    struct GroupAllocation {
-        Group* ptr = nullptr;
-        size_type count = 0U;
-
-        GroupAllocation() noexcept = default;
-        GroupAllocation(Group* p, size_type n) noexcept : ptr(p), count(n) {}
-        GroupAllocation(const GroupAllocation&) = delete;
-        GroupAllocation& operator=(const GroupAllocation&) = delete;
-
-        ~GroupAllocation() noexcept {
-            if (ptr != nullptr) {
-                for (size_type i = 0; i < count; ++i) {
-                    ptr[i].destroy_all();
-                }
-                ::operator delete(ptr, std::align_val_t{alignof(Group)});
-            }
-        }
-
-        Group* release() noexcept {
-            count = 0U;
-            return std::exchange(ptr, nullptr);
-        }
-    };
-
-    [[nodiscard]] static GroupAllocation allocate_groups(size_type num_groups) {
-        const size_type bytes = num_groups * sizeof(Group);
-        void* const raw = ::operator new(bytes, std::align_val_t{alignof(Group)});
-        std::memset(raw, 0, bytes);
-        auto* const ptr = static_cast<Group*>(raw);
-        for (size_type i = 0; i < num_groups; ++i) {
-            std::construct_at(ptr + i);
-        }
-        return GroupAllocation(ptr, num_groups);
-    }
-
     void destroy_and_deallocate() noexcept {
         if (groups_ == nullptr) {
             return;
         }
         const size_type num_groups = group_mask_ + 1U;
-        for (size_type i = 0; i < num_groups; ++i) {
-            groups_[i].destroy_all();
+        if constexpr (!std::is_trivially_destructible_v<Key>
+                      || (!IS_SET && !std::is_trivially_destructible_v<Value>)) {
+            for (size_type i = 0; i < num_groups; ++i) {
+                groups_[i].destroy_all();
+            }
         }
-        ::operator delete(groups_, std::align_val_t{alignof(Group)});
+        if constexpr (!Allocator::is_noop_deallocate) {
+            alloc_.deallocate_bytes(groups_, num_groups * sizeof(Group), alignof(Group));
+        }
         groups_ = nullptr;
         group_mask_ = 0U;
         size_ = 0U;
@@ -571,98 +631,33 @@ private:
         return groups_ == nullptr ? nullptr : groups_ + group_mask_ + 1U;
     }
 
-    [[nodiscard]] static constexpr size_type next_pow2_min2(size_type n) noexcept {
-        return n <= 2U ? 2U : std::bit_ceil(n);
-    }
-
-    [[nodiscard]] static constexpr std::uint32_t shift_for(size_type num_groups) noexcept {
-        return static_cast<std::uint32_t>(64U - static_cast<unsigned>(std::countr_zero(num_groups)));
-    }
-
-    [[nodiscard]] static constexpr size_type max_size_for(size_type num_groups) noexcept {
-        const size_type total_slots = num_groups * Group::SLOTS;
-        const size_type scaled = (total_slots * Group::LOAD_NUM) / Group::LOAD_DEN;
-        return scaled >= total_slots ? total_slots - 1U : (scaled == 0U ? 1U : scaled);
-    }
-
-    [[nodiscard]] static constexpr size_type groups_needed_for(size_type element_count) noexcept {
-        if (element_count == 0U) {
-            return 2U;
-        }
-        const size_type min_slots =
-            ((element_count * Group::LOAD_DEN) + Group::LOAD_NUM - 1U) / Group::LOAD_NUM;
-        size_type groups = next_pow2_min2((min_slots + Group::SLOTS - 1U) / Group::SLOTS);
-        while (max_size_for(groups) < element_count) {
-            groups *= 2U;
-        }
-        return groups;
-    }
-
-    template <typename Query>
-    [[nodiscard]] std::uint64_t mix_hash(const Query& key) const
-        noexcept(std::is_nothrow_invocable_v<const Hash&, const Query&>) {
-        const auto raw = static_cast<std::uint64_t>(hash_(key));
-        if constexpr (IsAvalanching<Hash>) {
-            return raw;
-        } else {
-            return mix64(raw);
-        }
-    }
-
     [[nodiscard]] size_type primary_group(std::uint64_t h) const noexcept {
         return static_cast<size_type>(h >> shift_);
     }
 
-    [[nodiscard]] static constexpr size_type probe_step(std::uint64_t h) noexcept {
-        return static_cast<size_type>((h >> 12U) | 1U);
-    }
-
-    // Single matching primitive for both DirectSimdGroup and TagSimdGroup: avoids computing
-    // countr_zero on misses and avoids sentinel-slot comparisons on hits.
+    // Unified matching primitive for DirectSimdGroup and TagSimdGroup behind one match_key() contract.
     template <typename Query, typename OnHit>
     [[nodiscard]] bool try_match_group(const Group& g,
                                        const Query& key,
                                        std::uint64_t h,
                                        OnHit&& on_hit) const {
         if constexpr (Group::IS_EXACT_MATCH) {
-            const std::uint32_t lanes = g.match_key_lanes(key, h);
-            if (lanes != 0U) [[likely]] {
-                on_hit(static_cast<std::uint32_t>(std::countr_zero(lanes))
-                       - Group::KEY_LANE_OFFSET);
+            const auto mask = g.match_key(key, h);
+            if (mask.any()) [[likely]] {
+                on_hit(mask.first());
                 return true;
             }
             return false;
         } else {
-            std::uint32_t mask = g.match_key(key, h);
-            while (mask != 0U) {
-                const auto slot = static_cast<std::uint32_t>(std::countr_zero(mask));
+            auto mask = g.match_key(key, h);
+            while (mask.any()) {
+                const std::uint32_t slot = mask.pop_first();
                 if (eq_(g.key_at(slot), key)) [[likely]] {
                     on_hit(slot);
                     return true;
                 }
-                mask &= mask - 1U;
             }
             return false;
-        }
-    }
-
-    template <bool Increment>
-    static void update_predecessors(Group* base,
-                                    size_type mask,
-                                    std::uint32_t shift,
-                                    std::uint64_t h,
-                                    size_type depth) noexcept {
-        size_type idx = static_cast<size_type>(h >> shift);
-        const size_type step = probe_step(h);
-        size_type delta = step;
-        for (size_type d = 0; d < depth; ++d) {
-            if constexpr (Increment) {
-                base[idx].inc_overflow(h);
-            } else {
-                base[idx].dec_overflow(h);
-            }
-            idx = (idx + delta) & mask;
-            delta += step;
         }
     }
 
@@ -673,23 +668,13 @@ private:
                                                                std::uint64_t h,
                                                                KeyArg&& key,
                                                                ValArgs&&... val_args) {
-        size_type idx = static_cast<size_type>(h >> shift);
-        const size_type step = probe_step(h);
-        size_type delta = step;
-        for (size_type depth = 0;; ++depth) {
-            const std::uint32_t empty_mask = base[idx].match_empty();
-            if (empty_mask != 0U) [[likely]] {
-                const auto slot = static_cast<std::uint32_t>(std::countr_zero(empty_mask));
-                base[idx].emplace_at(slot, h, std::forward<KeyArg>(key),
-                                     std::forward<ValArgs>(val_args)...);
-                if (depth > 0U) {
-                    update_predecessors<true>(base, mask, shift, h, depth);
-                }
-                return {base + idx, slot};
-            }
-            idx = (idx + delta) & mask;
-            delta += step;
+        const auto placed = Prober::find_empty_slot(base, mask, shift, h);
+        base[placed.group_idx].emplace_at(placed.slot, h, std::forward<KeyArg>(key),
+                                          std::forward<ValArgs>(val_args)...);
+        if (placed.depth > 0U) {
+            Prober::template update_predecessors<true>(base, mask, shift, h, placed.depth);
         }
+        return {base + placed.group_idx, placed.slot};
     }
 
     template <typename KeyArg, typename... ValArgs>
@@ -704,39 +689,33 @@ private:
     }
 
     template <typename KeyArg, typename... ValArgs>
-    VECTAB_NOINLINE std::pair<iterator, bool> try_emplace_slow(size_type g0,
-                                                               std::uint64_t h,
-                                                               KeyArg&& key,
-                                                               ValArgs&&... val_args) {
-        size_type idx = g0;
-        const size_type step = probe_step(h);
-        size_type delta = step;
+    STRIA_NOINLINE std::pair<iterator, bool> try_emplace_slow(std::uint64_t h,
+                                                              KeyArg&& key,
+                                                              ValArgs&&... val_args) {
+        ProbeSeq seq(h, shift_, group_mask_);
         size_type target_group = NPOS;
         std::uint32_t target_slot = 0U;
         size_type target_depth = 0U;
-        size_type depth = 0U;
 
-        if (const std::uint32_t em0 = groups_[g0].match_empty(); em0 != 0U) {
-            target_group = g0;
-            target_slot = static_cast<std::uint32_t>(std::countr_zero(em0));
+        if (const OccMask em0 = groups_[seq.group_index()].match_empty(); em0.any()) {
+            target_group = seq.group_index();
+            target_slot = em0.first();
             target_depth = 0U;
         }
 
-        if (groups_[g0].may_have_overflow(h)) {
-            while (depth < group_mask_) {
-                idx = (idx + delta) & group_mask_;
-                delta += step;
-                ++depth;
-                Group& g = groups_[idx];
+        if (groups_[seq.group_index()].may_have_overflow(h)) {
+            while (seq.depth < group_mask_) {
+                seq.advance();
+                Group& g = groups_[seq.group_index()];
                 std::uint32_t found = 0U;
                 if (try_match_group(g, key, h, [&](std::uint32_t s) noexcept { found = s; })) {
                     return {make_lazy_iter<false>(&g, found), false};
                 }
                 if (target_group == NPOS) {
-                    if (const std::uint32_t em = g.match_empty(); em != 0U) {
-                        target_group = idx;
-                        target_slot = static_cast<std::uint32_t>(std::countr_zero(em));
-                        target_depth = depth;
+                    if (const OccMask em = g.match_empty(); em.any()) {
+                        target_group = seq.group_index();
+                        target_slot = em.first();
+                        target_depth = seq.depth;
                     }
                 }
                 if (!g.may_have_overflow(h)) {
@@ -752,27 +731,26 @@ private:
         }
 
         while (target_group == NPOS) {
-            idx = (idx + delta) & group_mask_;
-            delta += step;
-            ++depth;
-            if (const std::uint32_t em = groups_[idx].match_empty(); em != 0U) {
-                target_group = idx;
-                target_slot = static_cast<std::uint32_t>(std::countr_zero(em));
-                target_depth = depth;
+            seq.advance();
+            if (const OccMask em = groups_[seq.group_index()].match_empty(); em.any()) {
+                target_group = seq.group_index();
+                target_slot = em.first();
+                target_depth = seq.depth;
             }
         }
 
         groups_[target_group].emplace_at(target_slot, h, std::forward<KeyArg>(key),
                                          std::forward<ValArgs>(val_args)...);
         if (target_depth > 0U) {
-            update_predecessors<true>(groups_, group_mask_, shift_, h, target_depth);
+            Prober::template update_predecessors<true>(groups_, group_mask_, shift_, h,
+                                                       target_depth);
         }
         ++size_;
         return {make_lazy_iter<false>(&groups_[target_group], target_slot), true};
     }
 
-    VECTAB_NOINLINE void rehash_groups(size_type new_num_groups) {
-        GroupAllocation alloc = allocate_groups(new_num_groups);
+    STRIA_NOINLINE void rehash_groups(size_type new_num_groups) {
+        GroupAllocation<Group, Allocator> alloc_guard(alloc_, new_num_groups);
         const size_type new_mask = new_num_groups - 1U;
         const std::uint32_t new_shift = shift_for(new_num_groups);
 
@@ -780,49 +758,49 @@ private:
             const size_type old_num_groups = group_mask_ + 1U;
             for (size_type gi = 0; gi < old_num_groups; ++gi) {
                 Group& src = groups_[gi];
-                std::uint32_t occ = src.match_occupied();
-                while (occ != 0U) {
-                    const auto slot = static_cast<size_type>(std::countr_zero(occ));
-                    const std::uint64_t h = mix_hash(src.key_at(slot));
+                OccMask occ = src.match_occupied();
+                while (occ.any()) {
+                    const auto slot = static_cast<size_type>(occ.pop_first());
+                    const std::uint64_t h = mix_hash(hash_, src.key_at(slot));
                     if constexpr (IS_SET) {
-                        insert_unique_into(alloc.ptr, new_mask, new_shift, h,
+                        insert_unique_into(alloc_guard.ptr, new_mask, new_shift, h,
                                            std::move_if_noexcept(const_cast<Key&>(src.key_at(slot))));
                     } else {
-                        insert_unique_into(alloc.ptr, new_mask, new_shift, h,
+                        insert_unique_into(alloc_guard.ptr, new_mask, new_shift, h,
                                            std::move_if_noexcept(const_cast<Key&>(src.key_at(slot))),
                                            std::move_if_noexcept(src.value_at(slot)));
                     }
-                    occ &= occ - 1U;
                 }
             }
         }
 
         Group* const old_groups = groups_;
         const size_type old_count = group_count();
-        groups_ = alloc.release();
+        groups_ = alloc_guard.release();
         group_mask_ = new_mask;
         shift_ = new_shift;
-        max_size_ = max_size_for(new_num_groups);
+        max_size_ = max_size_for<Group>(new_num_groups);
 
         if (old_groups != nullptr) {
-            for (size_type i = 0; i < old_count; ++i) {
-                old_groups[i].destroy_all();
+            if constexpr (!std::is_trivially_destructible_v<Key>
+                          || (!IS_SET && !std::is_trivially_destructible_v<Value>)) {
+                for (size_type i = 0; i < old_count; ++i) {
+                    old_groups[i].destroy_all();
+                }
             }
-            ::operator delete(old_groups, std::align_val_t{alignof(Group)});
+            if constexpr (!Allocator::is_noop_deallocate) {
+                alloc_.deallocate_bytes(old_groups, old_count * sizeof(Group), alignof(Group));
+            }
         }
     }
 
     template <typename Query>
     [[nodiscard]] std::pair<const Group*, std::uint32_t> find_overflow(const Query& key,
-                                                                       std::uint64_t h,
-                                                                       size_type g0) const {
-        size_type idx = g0;
-        const size_type step = probe_step(h);
-        size_type delta = step;
+                                                                       std::uint64_t h) const {
+        ProbeSeq seq(h, shift_, group_mask_);
         for (size_type probed = 1U; probed <= group_mask_; ++probed) {
-            idx = (idx + delta) & group_mask_;
-            delta += step;
-            const Group& g = groups_[idx];
+            seq.advance();
+            const Group& g = groups_[seq.group_index()];
             std::uint32_t found = 0U;
             if (try_match_group(g, key, h, [&](std::uint32_t s) noexcept { found = s; })) {
                 return {&g, found};
@@ -839,9 +817,8 @@ private:
         if (groups_ == nullptr) [[unlikely]] {
             return Iterator<IsConst>{};
         }
-        const std::uint64_t h = mix_hash(key);
-        const size_type g0 = primary_group(h);
-        const Group& g = groups_[g0];
+        const std::uint64_t h = mix_hash(hash_, key);
+        const Group& g = groups_[primary_group(h)];
         std::uint32_t slot = 0U;
         if (try_match_group(g, key, h, [&](std::uint32_t s) noexcept { slot = s; })) [[likely]] {
             return make_lazy_iter<IsConst>(&g, slot);
@@ -849,7 +826,7 @@ private:
         if (!g.may_have_overflow(h)) [[likely]] {
             return Iterator<IsConst>{};
         }
-        const auto [found_g, found_slot] = find_overflow(key, h, g0);
+        const auto [found_g, found_slot] = find_overflow(key, h);
         return found_g != nullptr ? make_lazy_iter<IsConst>(found_g, found_slot)
                                   : Iterator<IsConst>{};
     }
@@ -861,72 +838,97 @@ private:
             return;
         }
         constexpr size_type WINDOW = 16U;
-        struct Pending {
-            std::uint64_t hash;
-            const Group* g_ptr;
-        };
-        Pending ring[WINDOW];
-        const size_type prime = n < WINDOW ? n : WINDOW;
-        for (size_type i = 0; i < prime; ++i) {
-            const std::uint64_t h = mix_hash(keys[i]);
-            const Group* const gp = &groups_[primary_group(h)];
-            ring[i] = {h, gp};
-            prefetch_read(gp);
-        }
 
-        auto resolve = [&](size_type i, const Pending& cur) {
-            if (try_match_group(*cur.g_ptr, keys[i], cur.hash,
-                                [&](std::uint32_t s) noexcept { on_hit(i, cur.g_ptr, s); })) [[likely]] {
-                return;
+        if constexpr (Group::IS_EXACT_MATCH) {
+            // Slim 8B prefetch ring for DirectSimdGroup: match_key() ignores hash, so we only
+            // recompute hash on the rare miss branch where the group has non-zero overflow.
+            const Group* ring[WINDOW];
+            const size_type prime = n < WINDOW ? n : WINDOW;
+            for (size_type i = 0; i < prime; ++i) {
+                const Group* const gp = &groups_[primary_group(mix_hash(hash_, keys[i]))];
+                ring[i] = gp;
+                prefetch_read(gp);
             }
-            if (!cur.g_ptr->may_have_overflow(cur.hash)) [[likely]] {
-                on_miss(i);
-                return;
-            }
-            const auto g0 = static_cast<size_type>(cur.g_ptr - groups_);
-            const auto [fg, fslot] = find_overflow(keys[i], cur.hash, g0);
-            if (fg != nullptr) {
-                on_hit(i, fg, fslot);
-            } else {
-                on_miss(i);
-            }
-        };
 
-        const size_type main_end = n > WINDOW ? n - WINDOW : 0U;
-        for (size_type i = 0; i < main_end; ++i) {
-            const Pending cur = ring[i & (WINDOW - 1U)];
-            const std::uint64_t nh = mix_hash(keys[i + WINDOW]);
-            const Group* const ngp = &groups_[primary_group(nh)];
-            ring[i & (WINDOW - 1U)] = {nh, ngp};
-            prefetch_read(ngp);
-            resolve(i, cur);
-        }
-        for (size_type i = main_end; i < n; ++i) {
-            resolve(i, ring[i & (WINDOW - 1U)]);
-        }
-    }
-
-    template <typename Query, typename ValuePtr>
-    void find_batch_impl(std::span<const Query> keys, std::span<ValuePtr> out) const {
-        if (keys.size() != out.size()) {
-            throw std::invalid_argument("vectab::find_batch: keys and out spans must match in size");
-        }
-        if (groups_ == nullptr) [[unlikely]] {
-            for (ValuePtr& p : out) {
-                p = nullptr;
-            }
-            return;
-        }
-        run_batch_pipeline(
-            keys,
-            [&](size_type i, const Group* gp, std::uint32_t slot) noexcept {
-                if constexpr (std::is_const_v<std::remove_pointer_t<ValuePtr>>) {
-                    out[i] = &gp->value_at(slot);
-                } else {
-                    out[i] = &const_cast<Group*>(gp)->value_at(slot);
+            auto resolve = [&](size_type i, const Group* gp) {
+                const auto mask = gp->match_key(keys[i], 0U);
+                if (mask.any()) [[likely]] {
+                    on_hit(i, gp, mask.first());
+                    return;
                 }
-            },
-            [&](size_type i) noexcept { out[i] = nullptr; });
+                if (!gp->has_any_overflow()) [[likely]] {
+                    on_miss(i);
+                    return;
+                }
+                const std::uint64_t h = mix_hash(hash_, keys[i]);
+                if (!gp->may_have_overflow(h)) [[likely]] {
+                    on_miss(i);
+                    return;
+                }
+                const auto [fg, fslot] = find_overflow(keys[i], h);
+                if (fg != nullptr) {
+                    on_hit(i, fg, fslot);
+                } else {
+                    on_miss(i);
+                }
+            };
+
+            const size_type main_end = n > WINDOW ? n - WINDOW : 0U;
+            for (size_type i = 0; i < main_end; ++i) {
+                const Group* const cur = ring[i & (WINDOW - 1U)];
+                const Group* const ngp =
+                    &groups_[primary_group(mix_hash(hash_, keys[i + WINDOW]))];
+                ring[i & (WINDOW - 1U)] = ngp;
+                prefetch_read(ngp);
+                resolve(i, cur);
+            }
+            for (size_type i = main_end; i < n; ++i) {
+                resolve(i, ring[i & (WINDOW - 1U)]);
+            }
+        } else {
+            struct Pending {
+                std::uint64_t hash;
+                const Group* g_ptr;
+            };
+            Pending ring[WINDOW];
+            const size_type prime = n < WINDOW ? n : WINDOW;
+            for (size_type i = 0; i < prime; ++i) {
+                const std::uint64_t h = mix_hash(hash_, keys[i]);
+                const Group* const gp = &groups_[primary_group(h)];
+                ring[i] = {h, gp};
+                prefetch_read(gp);
+            }
+
+            auto resolve = [&](size_type i, const Pending& cur) {
+                if (try_match_group(*cur.g_ptr, keys[i], cur.hash,
+                                    [&](std::uint32_t s) { on_hit(i, cur.g_ptr, s); })) [[likely]] {
+                    return;
+                }
+                if (!cur.g_ptr->may_have_overflow(cur.hash)) [[likely]] {
+                    on_miss(i);
+                    return;
+                }
+                const auto [fg, fslot] = find_overflow(keys[i], cur.hash);
+                if (fg != nullptr) {
+                    on_hit(i, fg, fslot);
+                } else {
+                    on_miss(i);
+                }
+            };
+
+            const size_type main_end = n > WINDOW ? n - WINDOW : 0U;
+            for (size_type i = 0; i < main_end; ++i) {
+                const Pending cur = ring[i & (WINDOW - 1U)];
+                const std::uint64_t nh = mix_hash(hash_, keys[i + WINDOW]);
+                const Group* const ngp = &groups_[primary_group(nh)];
+                ring[i & (WINDOW - 1U)] = {nh, ngp};
+                prefetch_read(ngp);
+                resolve(i, cur);
+            }
+            for (size_type i = main_end; i < n; ++i) {
+                resolve(i, ring[i & (WINDOW - 1U)]);
+            }
+        }
     }
 
     template <bool IsConst>
@@ -946,10 +948,10 @@ private:
         Ptr cur = const_cast<Ptr>(groups_);
         Ptr end_ptr = cur + group_mask_ + 1U;
         while (cur != end_ptr) {
-            const std::uint32_t occ = cur->match_occupied();
-            if (occ != 0U) {
-                const auto slot = static_cast<std::uint32_t>(std::countr_zero(occ));
-                return Iterator<IsConst>(cur, end_ptr, slot, occ & (occ - 1U));
+            OccMask occ = cur->match_occupied();
+            if (occ.any()) {
+                const std::uint32_t slot = occ.pop_first();
+                return Iterator<IsConst>(cur, end_ptr, slot, occ.raw());
             }
             ++cur;
         }
@@ -963,8 +965,7 @@ private:
     std::uint32_t shift_ = 0U;
     [[no_unique_address]] Hash hash_{};
     [[no_unique_address]] KeyEqual eq_{};
+    [[no_unique_address]] Allocator alloc_{};
 };
 
-#undef VECTAB_NOINLINE
-
-}  // namespace vectab::detail
+}  // namespace stria::detail

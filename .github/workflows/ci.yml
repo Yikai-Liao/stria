@@ -51,8 +51,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DBUILD_TESTING=ON \
             -DBUILD_BENCHMARKS=OFF \
-            -DVECTAB_WARNINGS_AS_ERRORS=ON \
-            -DVECTAB_SANITIZE=${{ matrix.sanitize }}
+            -DSTRIA_WARNINGS_AS_ERRORS=ON \
+            -DSTRIA_SANITIZE=${{ matrix.sanitize }}
       - name: Build
         run: cmake --build build --parallel 4
       - name: Test

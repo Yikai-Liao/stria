@@ -2,17 +2,17 @@
 schema = 1
 
 [project]
-id = "vectab"
-title = "vectab"
-repo = "Yikai-Liao/vectab"
-primary = "vectab"
+id = "stria"
+title = "stria"
+repo = "Yikai-Liao/stria"
+primary = "stria"
 language = "cpp"
 library_paths = ["cpp/include", "cpp/src"]
 
 [build]
 type = "cmake"
-worker_relpath = "vectab_bench_worker"
-cmake_target = "vectab_bench_worker"
+worker_relpath = "stria_bench_worker"
+cmake_target = "stria_bench_worker"
 cmake_flags = ["-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=OFF", "-DBUILD_BENCHMARKS=ON"]
 
 [sampling.paired]
@@ -40,9 +40,21 @@ id = "length"
 label = "Table Size"
 
 [[implementations]]
-id = "vectab"
-label = "vectab::flat_map"
+id = "stria"
+label = "stria (flat_map / ordered_map)"
 role = "primary"
+language = "cpp"
+
+[[implementations]]
+id = "stria-arena"
+label = "stria::ordered_map (arena)"
+role = "peer"
+language = "cpp"
+
+[[implementations]]
+id = "cpython-dict"
+label = "CPython compact dict ref"
+role = "peer"
 language = "cpp"
 
 [[implementations]]
@@ -113,7 +125,35 @@ primary_display = "latency"
 
 [[operations]]
 id = "batch_lookup"
-label = "Out-of-L3 Batch Lookup (1M)"
+label = "Out-of-L3 Batch Lookup (4M / 256K)"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "ordered_small"
+label = "Ordered Small Dict Lifecycle (12 Keys)"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "ordered_jit_ic"
+label = "Ordered JIT Inline-Cache Hit (64 Keys)"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "ordered_churn"
+label = "Ordered 10x Churn + Order Verify + Misses"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "ordered_iterate"
+label = "Ordered Dense Iteration (256K)"
 reference = "std-unordered"
 unit = "items"
 primary_display = "latency"
