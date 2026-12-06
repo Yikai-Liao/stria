@@ -85,7 +85,10 @@ struct alignas(16) TagHeader {
     std::uint8_t ctrl[SLOTS];
     OverflowFilter overflow;
 
-    void init_empty() noexcept { std::memset(this, 0, sizeof(TagHeader)); }
+    void init_empty() noexcept {
+        std::memset(ctrl, 0, sizeof(ctrl));
+        overflow.clear();
+    }
 
     [[nodiscard]] static constexpr std::uint8_t encode_tag(std::uint64_t hash) noexcept {
         return static_cast<std::uint8_t>((hash & 0x7FU) | 0x80U);

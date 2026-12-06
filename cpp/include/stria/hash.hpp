@@ -40,8 +40,8 @@ inline std::uint64_t read_u32_le(const std::uint8_t* ptr) noexcept {
 
 inline std::uint64_t mum_mix(std::uint64_t a, std::uint64_t b) noexcept {
 #if defined(__SIZEOF_INT128__)
-    const unsigned __int128 prod =
-        static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
+    __extension__ using Uint128 = unsigned __int128;
+    const Uint128 prod = static_cast<Uint128>(a) * static_cast<Uint128>(b);
     return static_cast<std::uint64_t>(prod) ^ static_cast<std::uint64_t>(prod >> 64U);
 #elif defined(_MSC_VER) && defined(_M_X64)
     std::uint64_t hi = 0;

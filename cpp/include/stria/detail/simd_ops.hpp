@@ -13,11 +13,13 @@ namespace stria::detail {
 //   eliminating constant-pool weight tables and horizontal addv/addp reductions.
 // - x86_64 SSE2/AVX2/AVX-512, ARM64 SVE, WASM, scalar: 1 bit per lane (Shift = 0).
 #if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_FEATURE_SVE)
+#define STRIA_SIMD_MASK_SHIFT 2
 inline constexpr std::uint32_t SIMD_MASK_SHIFT = 2U;
 using Tag16MaskBits = std::uint64_t;
 using U32x16MaskBits = std::uint64_t;
 using U64x8MaskBits = std::uint32_t;
 #else
+#define STRIA_SIMD_MASK_SHIFT 0
 inline constexpr std::uint32_t SIMD_MASK_SHIFT = 0U;
 using Tag16MaskBits = std::uint32_t;
 using U32x16MaskBits = std::uint32_t;
@@ -116,16 +118,16 @@ using U64x8Mask = SimdMask<U64x8MaskBits, SIMD_MASK_SHIFT>;
 
 // Expand a 16-bit dense lane mask (bits 0..15) into canonical U32x16Mask lane positions.
 [[nodiscard]] constexpr U32x16Mask expand_u16_to_u32_mask(std::uint16_t dense_bits) noexcept {
-    if constexpr (SIMD_MASK_SHIFT == 0U) {
-        return U32x16Mask{static_cast<U32x16MaskBits>(dense_bits)};
-    } else {
-        std::uint64_t w = dense_bits;
-        w = (w | (w << 24U)) & 0x000000FF000000FFULL;
-        w = (w | (w << 12U)) & 0x000F000F000F000FULL;
-        w = (w | (w << 6U)) & 0x0303030303030303ULL;
-        w = (w | (w << 3U)) & 0x1111111111111111ULL;
-        return U32x16Mask{w};
-    }
+#if STRIA_SIMD_MASK_SHIFT == 0
+    return U32x16Mask{static_cast<U32x16MaskBits>(dense_bits)};
+#else
+    std::uint64_t w = dense_bits;
+    w = (w | (w << 24U)) & 0x000000FF000000FFULL;
+    w = (w | (w << 12U)) & 0x000F000F000F000FULL;
+    w = (w | (w << 6U)) & 0x0303030303030303ULL;
+    w = (w | (w << 3U)) & 0x1111111111111111ULL;
+    return U32x16Mask{w};
+#endif
 }
 
 /**

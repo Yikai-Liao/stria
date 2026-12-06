@@ -28,6 +28,9 @@ else()
       DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(highway)
+    set_target_properties(hwy PROPERTIES
+      INTERFACE_SYSTEM_INCLUDE_DIRECTORIES $<TARGET_PROPERTY:hwy,INTERFACE_INCLUDE_DIRECTORIES>
+    )
     target_link_libraries(stria_hwy INTERFACE hwy)
   endif()
 endif()
