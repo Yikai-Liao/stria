@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: BSD-2-Clause
+schema = 1
+
+[license]
+spdx = "BSD-2-Clause"
+include = [
+  "CMakeLists.txt",
+  "cpp/CMakeLists.txt",
+  "cpp/include/**/*.hpp",
+  "cpp/src/**/*.cpp",
+  "cpp/tests/**/*.cpp",
+  "bench/cpp/worker.cpp",
+  "bench/cpp/benchkit.hpp",
+]
+
+[symlinks]
+"CLAUDE.md" = "AGENTS.md"
+"cpp/CLAUDE.md" = "AGENTS.md"
+
+[pins]
+bun_package_manager = true
+
+[code]
+core = [
+  "cpp/include/vectab/detail/**/*.hpp",
+  "cpp/include/vectab/hash.hpp",
+  "cpp/src/**/*.cpp",
+]
+exclude = ["cpp/tests/**", "bench/**"]
+
+[code.languages.cpp]
+core = [
+  "cpp/include/vectab/detail/**/*.hpp",
+  "cpp/include/vectab/hash.hpp",
+  "cpp/src/**/*.cpp",
+]
+exclude = ["cpp/tests/**", "bench/**"]
+
+[code.languages.cpp.subsystems]
+group = ["cpp/include/vectab/detail/group.hpp"]
+table = ["cpp/include/vectab/detail/table_core.hpp"]
+simd = ["cpp/include/vectab/detail/simd_ops.hpp", "cpp/src/simd_kernels.cpp"]
+hash = ["cpp/include/vectab/hash.hpp"]
+
+[[boundaries]]
+name = "public-header-isolation"
+files = ["cpp/include/**/*.hpp"]
+forbid_includes = ["^hwy/", "Python\\.h", "^iostream$"]
+reason = "Public C++ headers must stay portable, stdlib-only, and free of private SIMD/runtime/iostream headers."
+
+[[boundaries]]
+name = "no-std-unordered-containers"
+files = ["cpp/include/**/*.hpp", "cpp/src/**/*.cpp"]
+forbid_includes = ["^unordered_map$", "^unordered_set$"]
+reason = "vectab core engine and public headers must never wrap std::unordered_map or std::unordered_set."
+
+[[boundaries]]
+name = "portable-build-paths"
+files = ["CMakeLists.txt", "cpp/CMakeLists.txt", "bench/catalog.toml"]
+forbid_patterns = ["/opt/homebrew", "/Users/", "/home/", "/usr/local/opt"]
+reason = "Build and benchmark files must remain host-portable with zero hardcoded developer machine paths."

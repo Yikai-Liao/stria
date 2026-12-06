@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: BSD-2-Clause
+schema = 1
+name = "local"
+executions = ["serial"]
+pairs = 15
+blocks = 3
+warm_ms = 25
+window_ms = 100
+sample_ms = 8
+
+[[include]]
+operation = "lookup_hit"
+
+[[include]]
+operation = "lookup_miss"
+
+[[include]]
+operation = "insert_grow"
+
+[[include]]
+operation = "erase_churn"
+
+[[include]]
+operation = "adversarial_keys"
+
+[[include]]
+operation = "iterate_full"
+
+[[include]]
+operation = "batch_lookup"

@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: BSD-2-Clause
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  checks: write
+  pull-requests: write
+
+jobs:
+  governance:
+    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@main
+
+  test:
+    name: Test (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64 Release
+            os: ubuntu-24.04
+            build_type: Release
+            sanitize: "OFF"
+          - label: Linux ARM64 Release
+            os: ubuntu-24.04-arm
+            build_type: Release
+            sanitize: "OFF"
+          - label: macOS ARM64 Release
+            os: macos-15
+            build_type: Release
+            sanitize: "OFF"
+          - label: Linux x86_64 ASan+UBSan
+            os: ubuntu-24.04
+            build_type: RelWithDebInfo
+            sanitize: "ON"
+          - label: macOS ARM64 ASan+UBSan
+            os: macos-15
+            build_type: RelWithDebInfo
+            sanitize: "ON"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DBUILD_TESTING=ON \
+            -DBUILD_BENCHMARKS=OFF \
+            -DVECTAB_WARNINGS_AS_ERRORS=ON \
+            -DVECTAB_SANITIZE=${{ matrix.sanitize }}
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  ci-ok:
+    name: CI Gate
+    needs: [governance, test]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "All required governance and test lanes passed."
+
+  pr-benchmarks:
+    if: github.event_name == 'pull_request'
+    needs: [governance, test]
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+
+  main-benchmarks:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [governance, test]
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main

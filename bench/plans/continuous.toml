@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause
+schema = 1
+name = "continuous"
+executions = ["serial"]
+pairs = 30
+blocks = 9
+warm_ms = 100
+window_ms = 400
+sample_ms = 20
+shards = 2
+
+[[include]]

@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: BSD-2-Clause
+schema = 1
+
+[project]
+id = "vectab"
+title = "vectab"
+repo = "Yikai-Liao/vectab"
+primary = "vectab"
+language = "cpp"
+library_paths = ["cpp/include", "cpp/src"]
+
+[build]
+type = "cmake"
+worker_relpath = "vectab_bench_worker"
+cmake_target = "vectab_bench_worker"
+cmake_flags = ["-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=OFF", "-DBUILD_BENCHMARKS=ON"]
+
+[sampling.paired]
+warm_ms = 25
+window_ms = 120
+pairs = 15
+
+[sampling.blocks]
+sample_ms = 10
+
+[sampling.blocks.short]
+count = 3
+agreement = 3
+
+[sampling.blocks.extended]
+count = 9
+agreement = 8
+
+[[axes]]
+id = "workload"
+label = "Key / Workload"
+
+[[axes]]
+id = "length"
+label = "Table Size"
+
+[[implementations]]
+id = "vectab"
+label = "vectab::flat_map"
+role = "primary"
+language = "cpp"
+
+[[implementations]]
+id = "unordered-dense"
+label = "ankerl::unordered_dense v4.5.0"
+role = "peer"
+language = "cpp"
+
+[[implementations]]
+id = "phmap"
+label = "phmap::flat_hash_map v2.0.0"
+role = "peer"
+language = "cpp"
+
+[[implementations]]
+id = "emhash8"
+label = "emhash8::HashMap"
+role = "peer"
+language = "cpp"
+
+[[implementations]]
+id = "std-unordered"
+label = "std::unordered_map"
+role = "reference"
+language = "cpp"
+
+[[operations]]
+id = "lookup_hit"
+label = "Scalar Lookup (100% Hit)"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "lookup_miss"
+label = "Scalar Lookup (100% Miss)"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "insert_grow"
+label = "Insert & Rehash Growth (No Reserve)"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "erase_churn"
+label = "Long-Horizon 50/50 Churn (10x Cap) + Misses"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "adversarial_keys"
+label = "Adversarial Stride Keys (k << 16)"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "iterate_full"
+label = "Full Sequential Iteration"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"
+
+[[operations]]
+id = "batch_lookup"
+label = "Out-of-L3 Batch Lookup (1M)"
+reference = "std-unordered"
+unit = "items"
+primary_display = "latency"

@@ -1,0 +1,13 @@
+{
+  "name": "vectab-devkit",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "tools": "foundry",
+    "check": "foundry check"
+  },
+  "devDependencies": {
+    "@yikai/foundry": "github:Yikai-Liao/foundry#main"
+  },
+  "packageManager": "bun@1.4.5"
+}
