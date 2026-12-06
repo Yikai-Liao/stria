@@ -137,15 +137,17 @@ struct alignas(64) DirectSimdGroup {
         }
     }
 
+    // Returns raw SIMD lane match bitmask (bits KEY_LANE_OFFSET..KEY_LANE_OFFSET+SLOTS-1).
+    // Bit 0 (and bit 1 for u32) are permanently 0 via occupied_lane_mask.
     template <typename Query>
-    [[nodiscard]] std::uint32_t match_key(const Query& query, std::uint64_t /*hash*/) const noexcept {
+    [[nodiscard]] std::uint32_t match_key_lanes(const Query& query,
+                                                std::uint64_t /*hash*/) const noexcept {
         if constexpr (std::is_pointer_v<Key>) {
             const auto target_bits =
                 static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(query));
-            const std::uint8_t eq_lanes = match_u64x8(&key_block, target_bits);
-            return (static_cast<std::uint32_t>(eq_lanes)
-                    & static_cast<std::uint32_t>(key_block.occupied_lane_mask))
-                   >> KEY_LANE_OFFSET;
+            const std::uint32_t eq_lanes =
+                static_cast<std::uint32_t>(match_u64x8(&key_block, target_bits));
+            return eq_lanes & static_cast<std::uint32_t>(key_block.occupied_lane_mask);
         } else {
             Key target{};
             if constexpr (std::same_as<std::remove_cvref_t<Query>, Key>) {
@@ -161,19 +163,20 @@ struct alignas(64) DirectSimdGroup {
             }
 
             if constexpr (sizeof(Key) == 8U) {
-                const std::uint8_t eq_lanes =
-                    match_u64x8(&key_block, key_to_bits<std::uint64_t>(target));
-                return (static_cast<std::uint32_t>(eq_lanes)
-                        & static_cast<std::uint32_t>(key_block.occupied_lane_mask))
-                       >> KEY_LANE_OFFSET;
+                const std::uint32_t eq_lanes = static_cast<std::uint32_t>(
+                    match_u64x8(&key_block, key_to_bits<std::uint64_t>(target)));
+                return eq_lanes & static_cast<std::uint32_t>(key_block.occupied_lane_mask);
             } else {
-                const std::uint16_t eq_lanes =
-                    match_u32x16(&key_block, key_to_bits<std::uint32_t>(target));
-                return (static_cast<std::uint32_t>(eq_lanes)
-                        & static_cast<std::uint32_t>(key_block.occupied_lane_mask))
-                       >> KEY_LANE_OFFSET;
+                const std::uint32_t eq_lanes = static_cast<std::uint32_t>(
+                    match_u32x16(&key_block, key_to_bits<std::uint32_t>(target)));
+                return eq_lanes & static_cast<std::uint32_t>(key_block.occupied_lane_mask);
             }
         }
+    }
+
+    template <typename Query>
+    [[nodiscard]] std::uint32_t match_key(const Query& query, std::uint64_t hash) const noexcept {
+        return match_key_lanes(query, hash) >> KEY_LANE_OFFSET;
     }
 
     [[nodiscard]] std::uint32_t match_occupied() const noexcept {
@@ -243,7 +246,7 @@ struct alignas(64) DirectSimdGroup {
 // Co-located Tag-SIMD group for arbitrary keys (std::string, structs, floats, custom KeyEqual).
 // Header is exactly 16 bytes: 12 control tags (0x00 empty, 0x80 | h2 occupied) + 4B OverflowFilter.
 template <typename Key, typename Value>
-struct alignas(64) TagSimdGroup {
+struct alignas(16) TagSimdGroup {
     static constexpr std::size_t SLOTS = 12U;
     static constexpr std::uint32_t FULL_SLOT_MASK = (1U << SLOTS) - 1U;
     static constexpr bool IS_EXACT_MATCH = false;

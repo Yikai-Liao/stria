@@ -67,7 +67,7 @@ flowchart LR
 Public headers under `cpp/include/` are strictly stdlib-only and forbidden from including `<hwy/...>` (enforced mechanically by `policy.toml`'s `public-header-isolation` boundary).
 
 All SIMD group matching lives in one file, [`cpp/src/simd_kernels.cpp`](../../cpp/src/simd_kernels.cpp), which depends unconditionally on Google Highway (`>= 1.2.0`):
-- Uses `hn::CappedTag<T, Lanes>` + `hn::LoadU` (via byte load + `hn::BitCast` to avoid any strict-aliasing UB across integer/pointer types) + `hn::Eq` + universal `hn::StoreMaskBits` (compatible with Highway 1.2.0+ across ARM64 NEON, ARM64 SVE, and x86_64 SSE2/AVX2/AVX-512).
+- Uses `hn::CappedTag<T, Lanes>` + `hn::LoadU` (via byte load + `hn::BitCast` to avoid any strict-aliasing UB across integer/pointer types) + `hn::Eq` + universal `hn::StoreMaskBits` (compatible with Highway 1.2.0+ across ARM64 NEON, ARM64 SVE, and x86_64 SSE2/AVX2/AVX-512). On fixed 128-bit SIMD targets (`!HWY_HAVE_SCALABLE && HWY_MAX_BYTES == 16`), four 2×64-bit (or 4×32-bit) equality masks are packed via `hn::ConcatEven` into a single vector before one `hn::StoreMaskBits` transfer, eliminating multi-transfer SIMD-to-GPR stalls.
 - Under Release builds with IPO (`VECTAB_ENABLE_IPO=ON`), link-time optimization inlines the Highway leaf kernels directly into `TableCore`'s hot loops with zero call overhead.
 
 ## Pipelined Batch Lookup

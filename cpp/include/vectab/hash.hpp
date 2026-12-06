@@ -80,7 +80,7 @@ inline constexpr std::uint64_t HASH_SECRET_3 = 0x589965cc75374cc3ULL;
  * Defends against low-entropy and stride-aligned keys (e.g. ``k << 16``).
  */
 [[nodiscard]] inline std::uint64_t mix64(std::uint64_t value) noexcept {
-    return detail::mum_mix(value ^ detail::HASH_SECRET_0, detail::HASH_SECRET_1);
+    return detail::mum_mix(value, 0x9e3779b97f4a7c15ULL);
 }
 
 /**
