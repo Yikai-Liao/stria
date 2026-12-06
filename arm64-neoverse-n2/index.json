@@ -1,0 +1,168 @@
+{
+  "schema": "benchkit.index.v1",
+  "project": {
+    "id": "stria",
+    "title": "stria",
+    "repo": "Yikai-Liao/stria",
+    "primary": "stria"
+  },
+  "uarch": "arm64-neoverse-n2",
+  "months": [
+    "2026-12"
+  ],
+  "cases": [
+    {
+      "id": "lookup_hit/u64_l2/8192@serial",
+      "operation": "lookup_hit",
+      "axes": {
+        "length": "8192",
+        "workload": "u64_l2"
+      }
+    },
+    {
+      "id": "lookup_hit/u64_highload/800000@serial",
+      "operation": "lookup_hit",
+      "axes": {
+        "length": "800000",
+        "workload": "u64_highload"
+      }
+    },
+    {
+      "id": "lookup_hit/u64_dram/4194304@serial",
+      "operation": "lookup_hit",
+      "axes": {
+        "length": "4194304",
+        "workload": "u64_dram"
+      }
+    },
+    {
+      "id": "lookup_hit/string_view/65536@serial",
+      "operation": "lookup_hit",
+      "axes": {
+        "length": "65536",
+        "workload": "string_view"
+      }
+    },
+    {
+      "id": "lookup_hit/zipf_u64/65536@serial",
+      "operation": "lookup_hit",
+      "axes": {
+        "length": "65536",
+        "workload": "zipf_u64"
+      }
+    },
+    {
+      "id": "lookup_miss/u64_l2/8192@serial",
+      "operation": "lookup_miss",
+      "axes": {
+        "length": "8192",
+        "workload": "u64_l2"
+      }
+    },
+    {
+      "id": "lookup_miss/u64_highload/800000@serial",
+      "operation": "lookup_miss",
+      "axes": {
+        "length": "800000",
+        "workload": "u64_highload"
+      }
+    },
+    {
+      "id": "lookup_miss/u64_dram/4194304@serial",
+      "operation": "lookup_miss",
+      "axes": {
+        "length": "4194304",
+        "workload": "u64_dram"
+      }
+    },
+    {
+      "id": "lookup_miss/string_view/65536@serial",
+      "operation": "lookup_miss",
+      "axes": {
+        "length": "65536",
+        "workload": "string_view"
+      }
+    },
+    {
+      "id": "insert_grow/u64/262144@serial",
+      "operation": "insert_grow",
+      "axes": {
+        "length": "262144",
+        "workload": "u64"
+      }
+    },
+    {
+      "id": "insert_grow/string/65536@serial",
+      "operation": "insert_grow",
+      "axes": {
+        "length": "65536",
+        "workload": "string"
+      }
+    },
+    {
+      "id": "erase_churn/u64_10x/32768@serial",
+      "operation": "erase_churn",
+      "axes": {
+        "length": "32768",
+        "workload": "u64_10x"
+      }
+    },
+    {
+      "id": "adversarial_keys/stride16_u64/16384@serial",
+      "operation": "adversarial_keys",
+      "axes": {
+        "length": "16384",
+        "workload": "stride16_u64"
+      }
+    },
+    {
+      "id": "iterate_full/u64/262144@serial",
+      "operation": "iterate_full",
+      "axes": {
+        "length": "262144",
+        "workload": "u64"
+      }
+    },
+    {
+      "id": "batch_lookup/u64_dram/4194304@serial",
+      "operation": "batch_lookup",
+      "axes": {
+        "length": "4194304",
+        "workload": "u64_dram"
+      }
+    },
+    {
+      "id": "ordered_small/local_12@serial",
+      "operation": "ordered_small",
+      "axes": {
+        "length": "12",
+        "workload": "local_12"
+      }
+    },
+    {
+      "id": "ordered_jit_ic/hit_64@serial",
+      "operation": "ordered_jit_ic",
+      "axes": {
+        "length": "64",
+        "workload": "hit_64"
+      }
+    },
+    {
+      "id": "ordered_churn/u64_10x/32768@serial",
+      "operation": "ordered_churn",
+      "axes": {
+        "length": "32768",
+        "workload": "u64_10x"
+      }
+    },
+    {
+      "id": "ordered_iterate/u64/262144@serial",
+      "operation": "ordered_iterate",
+      "axes": {
+        "length": "262144",
+        "workload": "u64"
+      }
+    }
+  ],
+  "updated_at": "2026-12-06T15:12:15.922Z"
+}
