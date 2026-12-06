@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "vectab-devkit",
+      "name": "stria-devkit",
       "devDependencies": {
         "@yikai/foundry": "github:Yikai-Liao/foundry#main",
       },

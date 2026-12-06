@@ -59,7 +59,6 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   ci-ok:
-    name: CI Gate
     needs: [governance, test]
     runs-on: ubuntu-24.04
     steps:
