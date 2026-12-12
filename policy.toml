@@ -11,11 +11,16 @@ include = [
   "cpp/tests/**/*.cpp",
   "bench/cpp/worker.cpp",
   "bench/cpp/benchkit.hpp",
+  "Cargo.toml",
+  "rust/stria/Cargo.toml",
+  "rust/stria/src/**/*.rs",
+  "rust/stria/tests/**/*.rs",
 ]
 
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
 "cpp/CLAUDE.md" = "AGENTS.md"
+"rust/CLAUDE.md" = "AGENTS.md"
 
 [pins]
 bun_package_manager = true
@@ -43,6 +48,17 @@ table = ["cpp/include/stria/detail/table_core.hpp"]
 ordered = ["cpp/include/stria/detail/ordered_table_core.hpp"]
 simd = ["cpp/include/stria/detail/simd_ops.hpp", "cpp/src/simd_kernels.cpp"]
 hash = ["cpp/include/stria/hash.hpp"]
+
+[code.languages.rust]
+core = ["rust/stria/src/**/*.rs"]
+exclude = ["rust/stria/tests/**"]
+
+[code.languages.rust.subsystems]
+group = ["rust/stria/src/group.rs"]
+intern = ["rust/stria/src/intern.rs"]
+table = ["rust/stria/src/flat_map.rs"]
+ordered = ["rust/stria/src/ordered_map.rs"]
+hash = ["rust/stria/src/hash.rs"]
 
 [[boundaries]]
 name = "public-header-isolation"

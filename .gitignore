@@ -1,7 +1,7 @@
 build/
 build-*/
 target/
-bin/
+/bin/
 node_modules/
 bench/results/
 .venv/
