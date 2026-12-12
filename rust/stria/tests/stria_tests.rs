@@ -261,3 +261,136 @@ fn ordered_set_and_adversarial_collision_saturation_soundness() {
         .collect();
     assert_eq!(remaining, expected);
 }
+
+#[test]
+fn swar_tag_header_exhaustive_occupancy_and_adjacent_borrow_oracle() {
+    use stria::{GROUP_SLOTS, TagHeader, default_simd_level};
+
+    let lvl = default_simd_level();
+    for mask in 0u16..(1u16 << GROUP_SLOTS) {
+        let mut hdr = TagHeader::default();
+        for slot in 0..GROUP_SLOTS {
+            if ((mask >> slot) & 1) != 0 {
+                let tag_hash = ((slot as u64) * 31 + (mask as u64)) & 0x7F;
+                hdr.set_occupied(slot, tag_hash);
+            }
+        }
+        assert_eq!(hdr.match_occupied(lvl), mask);
+        assert_eq!(hdr.match_empty(lvl), (!mask) & 0x0FFF);
+        let expected_first = (0..GROUP_SLOTS).find(|&s| ((mask >> s) & 1) == 0);
+        assert_eq!(hdr.first_empty(), expected_first);
+    }
+
+    for target in 0u64..128 {
+        let mut hdr = TagHeader::default();
+        let mut expected = 0u16;
+        for slot in 0..GROUP_SLOTS {
+            let h = match slot % 4 {
+                0 => target,
+                1 => (target + 1) & 0x7F,
+                2 => target.wrapping_sub(1) & 0x7F,
+                _ => 0x7F ^ target,
+            };
+            if slot != 5 && slot != 10 {
+                hdr.set_occupied(slot, h);
+                if h == target {
+                    expected |= 1u16 << slot;
+                }
+            }
+        }
+        assert_eq!(hdr.match_tag(lvl, target), expected, "target={target}");
+    }
+}
+
+#[test]
+fn id_table_and_epoch_cache_and_streaming_hash_soundness() {
+    use stria::{EpochCache, IdTable, hash_bytes, hash_u32_pair_slices, hash_u32x2, hash_u32x3};
+
+    let mut nodes: Vec<[u32; 3]> = Vec::new();
+    let mut tbl = IdTable::new();
+    for round in 0..3 {
+        for i in 0..1_500u32 {
+            let key = [i, i.wrapping_mul(19), i ^ 0xA5A5];
+            let h = hash_u32x3(key[0], key[1], key[2]);
+            let id = tbl.intern_in(
+                &mut nodes,
+                h,
+                |arena, idx| arena[idx as usize] == key,
+                |arena| {
+                    let next = arena.len() as u32;
+                    arena.push(key);
+                    next
+                },
+            );
+            assert_eq!(id, i, "round={round}");
+            assert_eq!(tbl.find_id(h, |idx| nodes[idx as usize] == key), Some(i));
+        }
+    }
+    assert_eq!(tbl.len(), 1_500);
+    tbl.clear();
+    assert!(tbl.is_empty());
+    assert_eq!(tbl.find_id(hash_u32x3(1, 19, 1 ^ 0xA5A5), |_| true), None);
+
+    let mut cache: EpochCache<[u32; 2], u32> = EpochCache::with_capacity(64);
+    for i in 0..32u32 {
+        let k = [i, i + 100];
+        let h = hash_u32x2(k[0], k[1]);
+        cache.insert_with_hash(h, k, i * 7);
+        assert_eq!(cache.get_with_hash(h, k), Some(i * 7));
+    }
+    cache.clear();
+    for i in 0..32u32 {
+        let k = [i, i + 100];
+        assert_eq!(cache.get_with_hash(hash_u32x2(k[0], k[1]), k), None);
+    }
+
+    let mut big_cache: EpochCache<[u32; 2], u32> = EpochCache::with_capacity(4096);
+    for round in 0..3u32 {
+        for i in 0..900u32 {
+            let k = [i + round * 10_000, i ^ 0x5A5A];
+            big_cache.insert_with_hash(hash_u32x2(k[0], k[1]), k, i + round);
+        }
+        let mut hits = 0usize;
+        for i in 0..900u32 {
+            let k = [i + round * 10_000, i ^ 0x5A5A];
+            if big_cache.get_with_hash(hash_u32x2(k[0], k[1]), k) == Some(i + round) {
+                hits += 1;
+            }
+        }
+        assert!(hits > 600, "round={round} hits={hits}");
+        big_cache.clear();
+        let probe = [round * 10_000, 0x5A5A];
+        assert_eq!(
+            big_cache.get_with_hash(hash_u32x2(probe[0], probe[1]), probe),
+            None
+        );
+    }
+    for e in 0..4105u32 {
+        let k = [e, e ^ 0xDEAD];
+        let h = hash_u32x2(k[0], k[1]);
+        big_cache.insert_with_hash(h, k, e);
+        assert_eq!(big_cache.get_with_hash(h, k), Some(e));
+        big_cache.clear();
+        assert_eq!(big_cache.get_with_hash(h, k), None);
+    }
+
+    let full = [11u32, 22, 33, 44, 55, 66, 77];
+    let baseline = hash_u32_pair_slices(0x1234, &full, &[]);
+    for split in 0..=full.len() {
+        assert_eq!(
+            hash_u32_pair_slices(0x1234, &full[..split], &full[split..]),
+            baseline,
+            "split={split}"
+        );
+    }
+
+    for len in 0..=128usize {
+        let buf: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+        let h1 = hash_bytes(&buf);
+        let mut modified = buf.clone();
+        if len > 0 {
+            modified[len - 1] ^= 1;
+            assert_ne!(h1, hash_bytes(&modified), "len={len}");
+        }
+    }
+}
